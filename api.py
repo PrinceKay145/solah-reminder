@@ -1,33 +1,86 @@
-import requests
 import asyncio
+from collections import OrderedDict
+from copy import deepcopy
+from datetime import date as local_date, datetime
+from time import monotonic
+
 import aiohttp
-from datetime import datetime
+import pytz
+
+
+_CACHE_TTL = 3600
+_CACHE_SIZE = 512
+_prayer_cache = OrderedDict()
+_inflight = {}
+
 
 async def get_prayer_times(city: str, country: str, method: int = 2, date: str = None) -> dict:
-    date_str = date if date else datetime.now().strftime("%d-%m-%Y")
-    async with aiohttp.ClientSession() as session:
-        async with session.get(
-            "https://api.aladhan.com/v1/timingsByCity",
-            params={
-                "city": city,
-                "country": country,
-                "method": method,
-                "date": date_str
-            }
-        ) as response:
-            if response.status == 200:
-                data = await response.json()
-                if data['code'] == 200:
-                    return{
-                        "date": data['data']['date']['readable'],
-                        "timings": data['data']['timings'],
-                        "location": f"{city}, {country}",
-                        "timezone": data['data']['meta']['timezone']
-                    }
-                else:
-                    return {"error": "API returned invalid data."}
-            else:
-                return {"error": "API request failed: " + str(response.status)}
+    # Re-evaluate the default date on every call, including at midnight.
+    if not date:
+        today = local_date.today()
+        date = f"{today.day:02d}-{today.month:02d}-{today.year:04d}"
+    key = (city, country, method, date)
+    cached = _prayer_cache.get(key)
+    if cached:
+        expiry, schedule = cached
+        if monotonic() < expiry:
+            _prayer_cache.move_to_end(key)
+            return deepcopy(schedule)
+        del _prayer_cache[key]
+
+    # Share one fetch per key. A cancelled handler must not cancel other waiters.
+    loop = asyncio.get_running_loop()
+    pending_key = (loop, key)
+    task = _inflight.get(pending_key)
+    if task is None:
+        task = loop.create_task(_fetch_prayer_times(key))
+        _inflight[pending_key] = task
+        task.add_done_callback(lambda _: _inflight.pop(pending_key, None))
+    return deepcopy(await asyncio.shield(task))
+
+
+async def _fetch_prayer_times(key):
+    city, country, method, date = key
+    params = {"city": city, "country": country, "method": method}
+    try:
+        datetime.strptime(date, "%d-%m-%Y")
+    except (TypeError, ValueError):
+        return {"error": "Invalid date. Use DD-MM-YYYY."}
+
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(
+                f"https://api.aladhan.com/v1/timingsByCity/{date}", params=params
+            ) as response:
+                if response.status != 200:
+                    return {"error": "API request failed: " + str(response.status)}
+                payload = await response.json()
+        if payload["code"] != 200:
+            return {"error": "API returned invalid data."}
+        data = payload["data"]
+        calendar = data["date"]
+        readable = calendar["readable"]
+        if "gregorian" in calendar and calendar["gregorian"]["date"] != date:
+            return {"error": "API returned a schedule for the wrong date."}
+        timezone = data["meta"]["timezone"]
+        timings = data["timings"]
+        if not isinstance(readable, str) or not readable.strip() or not isinstance(timezone, str):
+            return {"error": "API returned invalid data."}
+        pytz.timezone(timezone)
+        for prayer in ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"):
+            datetime.strptime(timings[prayer], "%H:%M")
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return {"error": "Could not retrieve prayer times. Please try again."}
+    except (KeyError, TypeError, ValueError):
+        return {"error": "API returned invalid data."}
+
+    schedule = {"date": readable, "timings": timings,
+                "location": f"{city}, {country}", "timezone": timezone}
+    _prayer_cache[key] = (monotonic() + _CACHE_TTL, schedule)
+    if len(_prayer_cache) > _CACHE_SIZE:
+        _prayer_cache.popitem(last=False)
+    return schedule
+
 
 async def get_location_info(latitude: float, longitude: float) -> dict:
     """
