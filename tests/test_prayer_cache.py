@@ -32,6 +32,11 @@ class Response:
 
 class PrayerCacheTests(IsolatedAsyncioTestCase):
     def setUp(self):
+        # Keep request counts stable even if a run spans UTC midnight.
+        self.now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        clock = patch.object(api, "datetime", wraps=datetime)
+        clock.start().now.side_effect = lambda zone: self.now.astimezone(zone)
+        self.addCleanup(clock.stop)
         api._prayer_cache.clear()
         self.addCleanup(api._prayer_cache.clear)
         client = patch.object(aiohttp.ClientSession, "_request", return_value=Response())
@@ -67,17 +72,6 @@ class PrayerCacheTests(IsolatedAsyncioTestCase):
         self.assertIn("Asr at 15:30 Today (in 2h 30m)", reply.await_args_list[1].args[0])
         self.assertEqual(self.request.await_count, 1)
 
-    async def test_default_date_changes_at_midnight(self):
-        with patch.object(api, "datetime", wraps=datetime) as clock:
-            clock.now.return_value = datetime(2026, 1, 1, 23, 59)
-            await api.get_prayer_times("A", "RU")
-            await api.get_prayer_times("A", "RU", date="01-01-2026")
-            clock.now.return_value = datetime(2026, 1, 2)
-            await api.get_prayer_times("A", "RU")
-        urls = [call.args[1] for call in self.request.await_args_list]
-        endpoint = "https://api.aladhan.com/v1/timingsByCity/"
-        self.assertEqual(urls, [endpoint + "01-01-2026", endpoint + "02-01-2026"])
-
     async def test_local_midnight_for_cold_and_warm_commands(self):
         with patch("dotenv.load_dotenv"):
             import bot
@@ -88,6 +82,7 @@ class PrayerCacheTests(IsolatedAsyncioTestCase):
 
         async def schedule(method, url, *, params, **kwargs):
             day = url.rsplit("/", 1)[1]
+            self.assertEqual(url, f"https://api.aladhan.com/v1/timingsByCity/{day}")
             city = params["city"]
             calls.append((city, day))
             response = Response()
@@ -98,11 +93,8 @@ class PrayerCacheTests(IsolatedAsyncioTestCase):
             return response
 
         self.request.side_effect = schedule
-        now = datetime(2026, 12, 31, 22, 30, tzinfo=timezone.utc)
-        with patch.dict(bot.user_locations, clear=True), patch.object(
-            api, "datetime", wraps=datetime
-        ) as clock, patch.object(bot, "datetime", clock):
-            clock.now.side_effect = lambda zone: now.astimezone(zone)
+        self.now = datetime(2026, 12, 31, 22, 30, tzinfo=timezone.utc)
+        with patch.dict(bot.user_locations, clear=True), patch.object(bot, "datetime", api.datetime):
             for uid, city in enumerate(zones):
                 bot.save_user_location(uid, city, "ng" if uid == 0 else "ru")
                 reply = AsyncMock()
@@ -116,23 +108,20 @@ class PrayerCacheTests(IsolatedAsyncioTestCase):
                     self.assertIn(f"Fajr at 05:11 {when}", reply.await_args.args[0])
             self.assertEqual(calls, [(city, day) for city in zones for day in days])
             # Lagos rolls over while the UTC day and both cache entries stay fixed.
-            now = now.replace(hour=23)
+            self.now = self.now.replace(hour=23)
             result = await api.get_prayer_times("Lagos", "ng")
             self.assertEqual(result["date"], days[1])
             yesterday = await api.get_prayer_times("Moscow", "ru", date=days[0])
             self.assertEqual(yesterday["date"], days[0])
+            # UTC midnight must reuse the explicit next-day entry, too.
+            self.now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+            result = await api.get_prayer_times("Lagos", "ng")
+            self.assertEqual(result["date"], days[1])
             self.assertEqual(len(calls), 4)
-
-    async def test_rejects_wrong_day_and_retries(self):
-        wrong, right = Response(), Response()
-        wrong.payload["data"]["date"]["gregorian"] = {"date": "31-12-2025"}
-        right.payload["data"]["date"]["gregorian"] = {"date": "01-01-2026"}
-        self.request.side_effect = [wrong, right]
-        self.assertIn("error", await api.get_prayer_times("A", "RU", date="01-01-2026"))
-        for _ in range(2):
-            result = await api.get_prayer_times("A", "RU", date="01-01-2026")
-            self.assertEqual(result["date"], "01 Jan 2026")
-        self.assertEqual(self.request.await_count, 2)
+            # A fresh request after UTC midnight must start with the new day.
+            api._prayer_cache.clear()
+            await api.get_prayer_times("Lagos", "ng")
+            self.assertEqual(calls[4:], [("Lagos", days[1])])
 
     async def test_lru_and_expiry(self):
         with patch.object(api, "_CACHE_SIZE", 2), patch.object(api, "monotonic") as now:
@@ -153,13 +142,18 @@ class PrayerCacheTests(IsolatedAsyncioTestCase):
         del missing.payload["data"]["timings"]["Isha"]
         malformed.payload["data"]["timings"]["Fajr"] = "25:00"
         zone.payload["data"]["meta"]["timezone"] = "No/Such_Zone"
-        failures = [unavailable, invalid, missing, malformed, zone, ValueError(),
-                    aiohttp.ServerDisconnectedError(), asyncio.TimeoutError()]
-        self.request.side_effect = failures + [Response()]
-        for _ in failures:
-            self.assertIn("error", await api.get_prayer_times("A", "RU"))
+        wrong, right = Response(), Response()
+        wrong.payload["data"]["date"]["gregorian"] = {"date": "31-12-2025"}
+        right.payload["data"]["date"]["gregorian"] = {"date": "01-01-2026"}
+        failures = [unavailable, invalid, missing, malformed, zone, wrong,
+                    ValueError(), aiohttp.ServerDisconnectedError()]
+        self.request.side_effect = failures + [right]
+        for failure in failures:
+            result = await api.get_prayer_times("A", "RU", date="01-01-2026")
+            self.assertIn("error", result, getattr(failure, "payload", failure))
         for _ in range(2):
-            self.assertIn("timings", await api.get_prayer_times("A", "RU"))
+            result = await api.get_prayer_times("A", "RU", date="01-01-2026")
+            self.assertEqual(result["date"], "01 Jan 2026")
         self.assertEqual(self.request.await_count, len(failures) + 1)
 
     async def test_shared_timeout_releases_waiters_and_allows_retry(self):

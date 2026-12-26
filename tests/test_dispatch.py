@@ -46,6 +46,7 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
             bot.main()
             app = capture.call_args.args[0]
 
+        self.assertEqual(app.concurrent_updates, 16)
         queue = app.update_queue
         for i in range(bot.MAX_UPDATES + 1):
             queue.put_nowait(i)
@@ -114,32 +115,29 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Kano, ng", command.message.reply_text.await_args.args[0])
             self.assertEqual(len(processor._locks), 0)
 
-    async def test_concurrency_bound(self):
-        processor = bot.UserUpdateProcessor()
-        active = peak = 0
-
-        async def visit():
-            nonlocal active, peak
-            active += 1
-            peak = max(active, peak)
+    async def assert_burst_limit(self, send, callback, limit):
+        # Drive the scheduled release ourselves. The limiter, semaphore and
+        # blocked coroutine all run normally, without waiting a real second.
+        with patch.object(asyncio.get_running_loop(), "call_later") as timer:
+            tasks = [asyncio.create_task(send(i)) for i in range(limit + 1)]
             await asyncio.sleep(0)
-            active -= 1
-
-        await asyncio.gather(*(processor.process_update(update(i), visit()) for i in range(64)))
-        self.assertEqual(peak, 16)
+            self.assertEqual(callback.await_count, limit)
+            self.assertEqual(timer.call_count, limit)
+            delay, release = timer.call_args.args
+            self.assertEqual(delay, 1)
+            release()
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=1)
+        self.assertEqual(callback.await_count, limit + 1)
 
     async def test_geocoder_pacing(self):
-        starts = []
+        async def locate(uid):
+            await bot.handle_location(update(uid), None)
 
-        async def geocode(**kwargs):
-            starts.append(asyncio.get_running_loop().time())
-            return dict(success=False)
-
+        geocode = AsyncMock(return_value={"success": False})
         with patch.object(bot.api, "get_location_info", geocode), patch.object(
             bot, "_geocoder_starts", asyncio.Semaphore(1)
         ):
-            await asyncio.gather(*(bot.handle_location(update(i), None) for i in range(2)))
-        self.assertGreaterEqual(starts[1] - starts[0], 0.99)
+            await self.assert_burst_limit(locate, geocode, 1)
 
     async def test_telegram_reply_burst(self):
         limiter = bot.ReplyLimiter()
@@ -148,12 +146,7 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         async def send(uid):
             await limiter.process_request(callback, (), {}, "sendMessage", {"chat_id": uid}, None)
 
-        await asyncio.gather(*(send(i) for i in range(1, 26)))
-        last = asyncio.create_task(send(26))
-        await asyncio.sleep(0)
-        self.assertEqual(callback.await_count, 25)
-        await asyncio.wait_for(last, timeout=2)
-        self.assertEqual(callback.await_count, 26)
+        await self.assert_burst_limit(send, callback, 25)
 
     async def test_group_limits_are_independent(self):
         limiter = bot.ReplyLimiter()
