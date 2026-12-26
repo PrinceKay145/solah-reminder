@@ -68,14 +68,60 @@ class PrayerCacheTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.request.await_count, 1)
 
     async def test_default_date_changes_at_midnight(self):
-        with patch.object(api, "local_date") as clock:
-            clock.today.side_effect = [datetime(2026, 1, 1).date(), datetime(2026, 1, 2).date()]
+        with patch.object(api, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 1, 1, 23, 59)
             await api.get_prayer_times("A", "RU")
             await api.get_prayer_times("A", "RU", date="01-01-2026")
+            clock.now.return_value = datetime(2026, 1, 2)
             await api.get_prayer_times("A", "RU")
         urls = [call.args[1] for call in self.request.await_args_list]
         endpoint = "https://api.aladhan.com/v1/timingsByCity/"
         self.assertEqual(urls, [endpoint + "01-01-2026", endpoint + "02-01-2026"])
+
+    async def test_local_midnight_for_cold_and_warm_commands(self):
+        with patch("dotenv.load_dotenv"):
+            import bot
+
+        days = ["31-12-2026", "01-01-2027"]
+        zones = {"Lagos": "Africa/Lagos", "Moscow": "Europe/Moscow"}
+        calls = []
+
+        async def schedule(method, url, *, params, **kwargs):
+            day = url.rsplit("/", 1)[1]
+            city = params["city"]
+            calls.append((city, day))
+            response = Response()
+            data = response.payload["data"]
+            data["meta"]["timezone"] = zones[city]
+            data["date"] = {"readable": day, "gregorian": {"date": day}}
+            data["timings"]["Fajr"] = "05:11" if day == days[1] else "05:10"
+            return response
+
+        self.request.side_effect = schedule
+        now = datetime(2026, 12, 31, 22, 30, tzinfo=timezone.utc)
+        with patch.dict(bot.user_locations, clear=True), patch.object(
+            api, "datetime", wraps=datetime
+        ) as clock, patch.object(bot, "datetime", clock):
+            clock.now.side_effect = lambda zone: now.astimezone(zone)
+            for uid, city in enumerate(zones):
+                bot.save_user_location(uid, city, "ng" if uid == 0 else "ru")
+                reply = AsyncMock()
+                update = SimpleNamespace(effective_user=SimpleNamespace(id=uid),
+                                         message=SimpleNamespace(reply_text=reply))
+                for _ in range(2):
+                    await bot.today(update, None)
+                    self.assertIn(days[uid], reply.await_args.args[0])
+                    await bot.next_prayer(update, None)
+                    when = "Tomorrow" if uid == 0 else "Today"
+                    self.assertIn(f"Fajr at 05:11 {when}", reply.await_args.args[0])
+            self.assertEqual(calls, [(city, day) for city in zones for day in days])
+            # Lagos rolls over while the UTC day and both cache entries stay fixed.
+            now = now.replace(hour=23)
+            result = await api.get_prayer_times("Lagos", "ng")
+            self.assertEqual(result["date"], days[1])
+            yesterday = await api.get_prayer_times("Moscow", "ru", date=days[0])
+            self.assertEqual(yesterday["date"], days[0])
+            self.assertEqual(len(calls), 4)
 
     async def test_rejects_wrong_day_and_retries(self):
         wrong, right = Response(), Response()
@@ -115,6 +161,16 @@ class PrayerCacheTests(IsolatedAsyncioTestCase):
         for _ in range(2):
             self.assertIn("timings", await api.get_prayer_times("A", "RU"))
         self.assertEqual(self.request.await_count, len(failures) + 1)
+
+    async def test_shared_timeout_releases_waiters_and_allows_retry(self):
+        self.request.side_effect = [asyncio.TimeoutError(), Response()]
+        results = await asyncio.gather(*(api.get_prayer_times("A", "RU") for _ in range(16)))
+        self.assertTrue(all("error" in result for result in results))
+        self.assertEqual(self.request.await_count, 1)
+        self.assertFalse(api._inflight)
+        for _ in range(2):
+            self.assertIn("timings", await api.get_prayer_times("A", "RU"))
+        self.assertEqual(self.request.await_count, 2)
 
     async def test_cancelling_one_caller_does_not_cancel_shared_fetch(self):
         started, release = asyncio.Event(), asyncio.Event()

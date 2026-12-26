@@ -1,7 +1,7 @@
 import asyncio
 from collections import OrderedDict
 from copy import deepcopy
-from datetime import date as local_date, datetime
+from datetime import datetime
 from time import monotonic
 
 import aiohttp
@@ -14,12 +14,25 @@ _prayer_cache = OrderedDict()
 _inflight = {}
 
 
+def _today(zone):
+    today = datetime.now(zone)
+    return f"{today.day:02d}-{today.month:02d}-{today.year:04d}"
+
+
 async def get_prayer_times(city: str, country: str, method: int = 2, date: str = None) -> dict:
-    # Re-evaluate the default date on every call, including at midnight.
-    if not date:
-        today = local_date.today()
-        date = f"{today.day:02d}-{today.month:02d}-{today.year:04d}"
-    key = (city, country, method, date)
+    # The provider supplies the city's timezone. Use the UTC day to discover it
+    # and recheck the local day even on cache hits or after a slow request.
+    day = date or _today(pytz.utc)
+    schedule = await _schedule_for((city, country, method, day))
+    if date or "error" in schedule:
+        return schedule
+    local_day = _today(pytz.timezone(schedule["timezone"]))
+    if local_day != day:
+        return await _schedule_for((city, country, method, local_day))
+    return schedule
+
+
+async def _schedule_for(key):
     cached = _prayer_cache.get(key)
     if cached:
         expiry, schedule = cached
