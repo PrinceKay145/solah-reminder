@@ -83,8 +83,17 @@ class UserUpdateProcessor(SimpleUpdateProcessor):
         user = getattr(update, "effective_user", None)
         key = user.id if user else None
         lock = self._locks.setdefault(key, asyncio.Lock())
-        async with lock:
+        try:
+            await lock.acquire()
+        except asyncio.CancelledError:
+            # PTB creates the handler coroutine before we wait for this user.
+            if asyncio.iscoroutine(coroutine):
+                coroutine.close()
+            raise
+        try:
             await coroutine
+        finally:
+            lock.release()
 
 
 async def _take_slot(slots, interval):

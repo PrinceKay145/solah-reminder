@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import os
 import unittest
 from types import SimpleNamespace
@@ -19,6 +20,25 @@ def update(uid):
 
 
 class DispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancellation_while_waiting_for_user_closes_handler(self):
+        processor = bot.UserUpdateProcessor()
+        request = update(1)
+        release = asyncio.Event()
+        first = asyncio.create_task(processor.process_update(request, release.wait()))
+        await asyncio.sleep(0)
+        handler = bot.start(request, None)
+        second = asyncio.create_task(processor.process_update(request, handler))
+        await asyncio.sleep(0)
+        self.assertEqual(processor.current_concurrent_updates, 2)
+        second.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await second
+        release.set()
+        await first
+        self.assertEqual(inspect.getcoroutinestate(handler), inspect.CORO_CLOSED)
+        request.message.reply_text.assert_not_awaited()
+        self.assertEqual(processor.current_concurrent_updates, 0)
+
     async def test_queue_cancellation_and_shutdown(self):
         with patch.dict(os.environ, {"RENDER": ""}), patch.object(
             Application, "run_polling", autospec=True
