@@ -1,11 +1,20 @@
-from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
-import os
-from dotenv import load_dotenv
-import api
-from datetime import datetime, timedelta
+import asyncio
 import logging
+import os
+from datetime import datetime, timedelta
+from weakref import WeakValueDictionary
+
 import pytz
+from aiohttp import ClientError
+from dotenv import load_dotenv
+from telegram import Update
+from telegram.ext import (
+    ApplicationBuilder, BaseRateLimiter, CommandHandler, ContextTypes,
+    MessageHandler, SimpleUpdateProcessor, filters,
+)
+
+import api
+
 # Enable logging
 if os.getenv('RENDER'):
     logging.basicConfig(
@@ -28,6 +37,104 @@ load_dotenv()
 
 TOKEN = os.getenv('TOKEN')
 RENDER_EXTERNAL_URL = os.getenv('RENDER_EXTERNAL_URL', 'https://solah-reminder.onrender.com')
+
+
+MAX_UPDATES = 16
+
+
+class UpdateQueue(asyncio.Queue):
+    """Keep PTB's single fetcher from spawning a waiting task per queued update."""
+
+    def __init__(self):
+        super().__init__()
+        self._active = 0
+        self._ready = asyncio.Event()
+        self._ready.set()
+
+    async def get(self):
+        await self._ready.wait()
+        return await super().get()
+
+    def get_nowait(self):
+        # Used by both Queue.get() and PTB's shutdown drain. Count only
+        # successful dequeues so a cancelled get never consumes capacity.
+        item = super().get_nowait()
+        self._active += 1
+        if self._active >= MAX_UPDATES:
+            self._ready.clear()
+        return item
+
+    def task_done(self):
+        super().task_done()
+        self._active -= 1
+        if self._active < MAX_UPDATES:
+            self._ready.set()
+
+
+class UserUpdateProcessor(SimpleUpdateProcessor):
+    """Keep each user's updates in arrival order, including across chats."""
+
+    def __init__(self):
+        super().__init__(max_concurrent_updates=MAX_UPDATES)
+        # Holders and waiters keep their own strong references until done.
+        self._locks = WeakValueDictionary()
+
+    async def do_process_update(self, update, coroutine):
+        user = getattr(update, "effective_user", None)
+        key = user.id if user else None
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        try:
+            await lock.acquire()
+        except asyncio.CancelledError:
+            # PTB creates the handler coroutine before we wait for this user.
+            if asyncio.iscoroutine(coroutine):
+                coroutine.close()
+            raise
+        try:
+            await coroutine
+        finally:
+            lock.release()
+
+
+async def _take_slot(slots, interval):
+    await slots.acquire()
+    asyncio.get_running_loop().call_later(interval, slots.release)
+
+
+class ReplyLimiter(BaseRateLimiter):
+    """Allow brief bursts while bounding outbound Telegram traffic."""
+
+    def __init__(self):
+        self._replies = asyncio.Semaphore(25)
+        self._groups = WeakValueDictionary()
+
+    async def initialize(self):
+        pass
+
+    async def shutdown(self):
+        pass
+
+    async def process_request(self, callback, args, kwargs, endpoint, data, rate_limit_args):
+        if endpoint == "sendMessage":
+            chat_id = data["chat_id"]
+            if isinstance(chat_id, int) and chat_id < 0:
+                group = self._groups.setdefault(chat_id, asyncio.Semaphore(20))
+                await _take_slot(group, 60)
+            await _take_slot(self._replies, 1)
+        return await callback(*args, **kwargs)
+
+
+# Keep Nominatim lookups serialized even when a request lasts over a second.
+_geocoder = asyncio.Lock()
+_geocoder_starts = asyncio.Semaphore(1)
+
+
+async def _prayer_times(city, country, **kwargs):
+    try:
+        return await api.get_prayer_times(city, country, **kwargs)
+    except (ClientError, ConnectionError, asyncio.TimeoutError):
+        return {"error": "Could not fetch prayer times. Please try again."}
+
 
 user_locations={}
 def save_user_location(user_id:int, city:str, country:str) -> None:
@@ -81,7 +188,9 @@ async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     await update.message.reply_text("📍 Processing your location...")
 
-    location_info = await api.get_location_info(latitude=latitude, longitude=longitude)
+    async with _geocoder:
+        await _take_slot(_geocoder_starts, 1)
+        location_info = await api.get_location_info(latitude=latitude, longitude=longitude)
 
     if location_info['success']:
         city = location_info['city']
@@ -185,7 +294,7 @@ async def next_prayer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user_location = get_user_location(user_id)
     city, country = user_location["city"], user_location["country"]
 
-    prayer_data = await api.get_prayer_times(city, country)
+    prayer_data = await _prayer_times(city, country)
     
     if "error" in prayer_data:
         await update.message.reply_text("Error: " + prayer_data["error"])
@@ -210,7 +319,7 @@ async def next_prayer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     # If no more prayers today, get first prayer of next day
     if next_prayer_name is None:
         tomorrow = (current_datetime + timedelta(days=1)).strftime("%d-%m-%Y")
-        tomorrow_data = await api.get_prayer_times(city, country, date=tomorrow)
+        tomorrow_data = await _prayer_times(city, country, date=tomorrow)
         if "error" in tomorrow_data:
             await update.message.reply_text("Error getting tomorrow's prayer times")
             return
@@ -249,7 +358,7 @@ async def today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_location = get_user_location(user_id=user_id)
     city, country = user_location["city"], user_location["country"]
 
-    prayer_data = await api.get_prayer_times(city, country)
+    prayer_data = await _prayer_times(city, country)
     if "error" in prayer_data:
         await update.message.reply_text("Error: " + prayer_data["error"])
         return 
@@ -289,7 +398,14 @@ async def today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 #     await update.message.reply_text("Location's prayer times are:")
 
 def main() -> None:
-    app = ApplicationBuilder().token(TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(TOKEN)
+        .update_queue(UpdateQueue())
+        .concurrent_updates(UserUpdateProcessor())
+        .rate_limiter(ReplyLimiter())
+        .build()
+    )
 
     app.add_handler(CommandHandler("hello", hello))
     app.add_handler(CommandHandler("start", start))
